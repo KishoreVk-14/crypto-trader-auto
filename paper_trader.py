@@ -49,6 +49,13 @@ def _env_int(name: str, default: int) -> int:
     return int(os.getenv(name, default))
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    v = os.getenv(name)
+    if v is None:
+        return default
+    return v.strip().lower() in ("true", "1", "yes", "y", "t", "on")
+
+
 @dataclass(frozen=True)
 class Config:
     exchange: str = os.getenv("EXCHANGE", "okx")
@@ -63,7 +70,7 @@ class Config:
     risk_pct: float = _env_float("RISK_PCT", 0.01)            # equity risked per trade
     max_pos_pct: float = _env_float("MAX_POS_PCT", 0.20)      # max notional per position
     max_same_side: int = _env_int("MAX_SAME_SIDE", 2)         # max concurrent LONG or SHORT per strategy
-    strategies_enabled: str = os.getenv("STRATEGIES_ENABLED", "all")  # comma-separated names, or all
+    strategies_enabled: str = os.getenv("STRATEGIES_ENABLED", "breakout,trend,regime_switch,short_pullback")  # comma-separated names
     fee: float = _env_float("FEE", 0.001)                     # per side (0.1%)
     slippage: float = _env_float("SLIPPAGE", 0.0005)          # per side (0.05%)
     max_bars: int = _env_int("MAX_BARS", 48)                  # base time stop
@@ -73,6 +80,21 @@ class Config:
     min_trades_ready: int = _env_int("MIN_TRADES_READY", 30)
     backtest_days: int = _env_int("BACKTEST_DAYS", 730)
     backtest_path: str = os.getenv("BACKTEST_PATH", "backtest_4h.json")
+    btc_regime_filter: bool = _env_bool("BTC_REGIME_FILTER", False)
+    btc_allow_neutral: bool = _env_bool("BTC_ALLOW_NEUTRAL", False)
+    btc_regime_symbol: str = os.getenv("BTC_REGIME_SYMBOL", "BTC/USDT")
+    btc_filter_strategies: str = os.getenv("BTC_FILTER_STRATEGIES", "all")
+    # Exit configuration (Phase 2B)
+    exit_be_r: float = _env_float("EXIT_BE_R", 1.2)
+    exit_trail_r: float = _env_float("EXIT_TRAIL_R", 0.0)
+    exit_trail_atr_mult: float = _env_float("EXIT_TRAIL_ATR_MULT", 1.5)
+    # 4H confirmation for 1H pullbacks (Phase 2C)
+    pullback_4h_confirm: bool = _env_bool("PULLBACK_4H_CONFIRM", False)
+    pullback_4h_mode: str = os.getenv("PULLBACK_4H_MODE", "regime")
+    # Telegram interactive controls (Phase 2D)
+    telegram_token: str = os.getenv("TELEGRAM_TOKEN", "")
+    telegram_chat_id: str = os.getenv("TELEGRAM_CHAT_ID", "")
+    telegram_authorized_users: str = os.getenv("TELEGRAM_AUTHORIZED_USERS", "")
 
 
 # --------------------------------------------------------------------------- #
@@ -223,7 +245,7 @@ def strat_pullback(symbol, last, prev, n) -> Scan:
 
 
 def strat_breakout(symbol, last, prev, n) -> Scan:
-    """Volume breakout: close above prior 20-bar high on 1.5x volume with ADX >= 20 & rising EMA200. Stop 2 ATR, 2.5R."""
+    """Volume breakout: close above prior 20-bar high on 1.5x volume with ADX >= 20 & rising EMA200. Stop 3 ATR, 2.5R."""
     if (nr := _not_ready(last, n)) is not None:
         return nr
     vr = last.volume / last.vol_ma if last.vol_ma else 0.0
@@ -236,13 +258,13 @@ def strat_breakout(symbol, last, prev, n) -> Scan:
          f"close {last.close:.6g} vs high {last.hh20:.6g}"),
         ("Volume at least 1.5x average", bool(vr > 1.5), f"{vr:.1f}x average"),
     ]
-    risk = 2.0 * last.atr
+    risk = 3.0 * last.atr
     return _finish("breakout", symbol, last, checks, last.close - risk, last.close + 2.5 * risk,
                    f"20-candle breakout, volume {vr:.1f}x")
 
 
 def strat_trend(symbol, last, prev, n) -> Scan:
-    """Donchian trend entry: fresh close above 55-bar high above rising EMA200 & ADX >= 20. Trailed stop, 4R ceiling."""
+    """Donchian trend entry: fresh close above 55-bar high above rising EMA200 & ADX >= 20. Trailed stop (3.75 ATR), 4R ceiling."""
     if (nr := _not_ready(last, n)) is not None:
         return nr
     rising = last.ema200 > last.ema200_prev5
@@ -255,7 +277,7 @@ def strat_trend(symbol, last, prev, n) -> Scan:
         ("Fresh breakout (previous candle was not one)", bool(prev.close <= prev.hh55),
          "new breakout" if prev.close <= prev.hh55 else "already above the high"),
     ]
-    risk = 2.5 * last.atr
+    risk = 3.75 * last.atr
     return _finish("trend", symbol, last, checks, last.close - risk, last.close + 4.0 * risk,
                    "55-candle trend breakout (trailed)")
 
@@ -343,6 +365,198 @@ INFO = {
 
 
 # --------------------------------------------------------------------------- #
+# BTC 4H Regime Filter
+# --------------------------------------------------------------------------- #
+@dataclass
+class BtcRegimeInfo:
+    regime: str  # "BULLISH", "BEARISH", "NEUTRAL", "MISSING", "STALE", "INSUFFICIENT"
+    ts: int | None
+    close: float | None
+    ema50: float | None
+    ema200: float | None
+    reason: str
+    is_valid: bool
+
+
+def resample_to_4h(df_1h: pd.DataFrame) -> pd.DataFrame:
+    """Resamples 1h OHLCV candles to 4h OHLCV candles."""
+    if df_1h.empty:
+        return df_1h
+    df = df_1h.copy()
+    tf_4h = TF_MS["4h"]
+    df["bucket"] = (df["ts"] // tf_4h) * tf_4h
+    grouped = df.groupby("bucket")
+    res = pd.DataFrame({
+        "ts": grouped["bucket"].first(),
+        "open": grouped["open"].first(),
+        "high": grouped["high"].max(),
+        "low": grouped["low"].min(),
+        "close": grouped["close"].last(),
+        "volume": grouped["volume"].sum(),
+    }).reset_index(drop=True)
+    return res
+
+
+def eval_btc_regime(btc_4h_df: pd.DataFrame | None, as_of_ts: int | None = None,
+                    max_staleness_ms: int | None = None) -> BtcRegimeInfo:
+    """Evaluates the BTC 4H market regime on completed candles only.
+    - BULLISH: Close > EMA50 and EMA50 > EMA200
+    - BEARISH: Close < EMA50 and EMA50 < EMA200
+    - NEUTRAL: Otherwise
+    """
+    tf_4h = TF_MS["4h"]
+    if as_of_ts is None:
+        as_of_ts = now_ms()
+    if max_staleness_ms is None:
+        max_staleness_ms = 2 * tf_4h  # 8 hours
+
+    if btc_4h_df is None or len(btc_4h_df) == 0:
+        return BtcRegimeInfo("MISSING", None, None, None, None, "No BTC 4H data available", False)
+
+    # 1. Strictly completed 4H candles only (never currently forming candle)
+    completed = btc_4h_df[btc_4h_df["ts"] + tf_4h <= as_of_ts].reset_index(drop=True)
+
+    # 2. Require at least 210 completed candles for valid EMA200 calculation
+    if len(completed) < 210:
+        return BtcRegimeInfo("INSUFFICIENT", None, None, None, None,
+                             f"Insufficient completed BTC 4H candles ({len(completed)} < 210)", False)
+
+    # 3. Check data freshness
+    last_candle = completed.iloc[-1]
+    last_close_ts = int(last_candle["ts"]) + tf_4h
+    age_ms = as_of_ts - last_close_ts
+    if age_ms > max_staleness_ms:
+        return BtcRegimeInfo("STALE", int(last_candle["ts"]), float(last_candle["close"]), None, None,
+                             f"BTC 4H candle is stale ({age_ms / 3600000:.1f}h old > {max_staleness_ms / 3600000:.1f}h limit)", False)
+
+    # 4. Compute indicators on completed candles
+    d = completed.copy()
+    if "ema50" not in d.columns or d["ema50"].isna().any():
+        d["ema50"] = ema(d["close"], 50)
+    if "ema200" not in d.columns or d["ema200"].isna().any():
+        d["ema200"] = ema(d["close"], 200)
+
+    last = d.iloc[-1]
+    close = float(last["close"])
+    ema50 = float(last["ema50"])
+    ema200 = float(last["ema200"])
+
+    if math.isnan(ema50) or math.isnan(ema200):
+        return BtcRegimeInfo("INSUFFICIENT", int(last["ts"]), close, None, None, "EMA calculation returned NaN", False)
+
+    # 5. Classify regime
+    if close > ema50 and ema50 > ema200:
+        regime = "BULLISH"
+        reason = f"BTC 4H Close ({close:.1f}) > EMA50 ({ema50:.1f}) > EMA200 ({ema200:.1f})"
+    elif close < ema50 and ema50 < ema200:
+        regime = "BEARISH"
+        reason = f"BTC 4H Close ({close:.1f}) < EMA50 ({ema50:.1f}) < EMA200 ({ema200:.1f})"
+    else:
+        regime = "NEUTRAL"
+        reason = f"BTC 4H Close={close:.1f}, EMA50={ema50:.1f}, EMA200={ema200:.1f} (mixed/compression)"
+
+    return BtcRegimeInfo(regime, int(last["ts"]), close, ema50, ema200, reason, True)
+
+
+def is_signal_allowed_by_btc_filter(cfg: Config, sig: Signal, btc_regime: BtcRegimeInfo | None) -> tuple[bool, str]:
+    """Applies BTC 4H regime filter to a candidate signal."""
+    if not cfg.btc_regime_filter:
+        return True, "BTC regime filter disabled"
+
+    # BTC itself is exempt from its own filter
+    if sig.symbol == cfg.btc_regime_symbol or sig.symbol.startswith("BTC/"):
+        return True, "BTC self-exemption"
+
+    # Missing/invalid/stale BTC data fails closed for altcoins
+    if btc_regime is None or not btc_regime.is_valid:
+        reason = btc_regime.reason if btc_regime else "No BTC regime info provided"
+        return False, f"BTC 4H data invalid or unavailable: {reason}"
+
+    if btc_regime.regime == "BULLISH":
+        if sig.side == "LONG":
+            return True, "BULLISH BTC regime permits altcoin LONG"
+        return False, f"Altcoin SHORT blocked: BTC 4H is BULLISH ({btc_regime.reason})"
+
+    if btc_regime.regime == "BEARISH":
+        if sig.side == "SHORT":
+            return True, "BEARISH BTC regime permits altcoin SHORT"
+        return False, f"Altcoin LONG blocked: BTC 4H is BEARISH ({btc_regime.reason})"
+
+    # NEUTRAL regime
+    if cfg.btc_allow_neutral:
+        return True, f"NEUTRAL BTC regime permitted by config ({btc_regime.reason})"
+    return False, f"Altcoin {sig.side} blocked: BTC 4H is NEUTRAL and btc_allow_neutral is false ({btc_regime.reason})"
+
+
+# --------------------------------------------------------------------------- #
+# Completed 4H-Candle Confirmation for 1H Pullbacks (Phase 2C)
+# --------------------------------------------------------------------------- #
+def eval_4h_pullback_confirmation(df_4h: pd.DataFrame | None, side: str, as_of_ts: int,
+                                 mode: str = "regime", max_staleness_ms: int | None = None) -> tuple[bool, str]:
+    """Validates higher-timeframe 4H trend confirmation using strictly completed 4H candles (ts + 4h <= as_of_ts).
+    - Long (pullback):
+        - 'regime' (default): 4H Close > EMA50 and EMA50 > EMA200
+        - 'ema50': 4H Close > EMA50
+    - Short (short_pullback or regime_switch pullback leg):
+        - 'regime' (default): 4H Close < EMA50 and EMA50 < EMA200
+        - 'ema50': 4H Close < EMA50
+    """
+    if df_4h is None or len(df_4h) < 210:
+        return False, f"Insufficient 4H candle history for confirmation (requires 210+, got {len(df_4h) if df_4h is not None else 0})"
+
+    tf_4h = TF_MS["4h"]
+    df = df_4h.copy()
+    if "ema50" not in df.columns:
+        df["ema50"] = ema(df["close"], 50)
+    if "ema200" not in df.columns:
+        df["ema200"] = ema(df["close"], 200)
+
+    # Strictly completed 4H candles only
+    df_completed = df[df["ts"] + tf_4h <= as_of_ts]
+    if len(df_completed) < 210:
+        return False, f"Insufficient completed 4H candles ({len(df_completed)} < 210)"
+
+    last = df_completed.iloc[-1]
+    completed_close_ts = int(last["ts"]) + tf_4h
+
+    # Staleness check (e.g. within 2 completed 4H candles = 8 hours)
+    if max_staleness_ms is not None and (as_of_ts - completed_close_ts) > max_staleness_ms:
+        return False, f"Completed 4H candle is stale (closed {fmt_ts(completed_close_ts)} UTC)"
+
+    close = float(last["close"])
+    ema50 = float(last["ema50"])
+    ema200 = float(last["ema200"])
+
+    if mode == "regime":
+        if side == "LONG":
+            if close > ema50 and ema50 > ema200:
+                return True, f"4H Bullish (Close {close:.2f} > EMA50 {ema50:.2f} > EMA200 {ema200:.2f})"
+            return False, f"4H not bullish (Close={close:.2f}, EMA50={ema50:.2f}, EMA200={ema200:.2f})"
+        else:
+            if close < ema50 and ema50 < ema200:
+                return True, f"4H Bearish (Close {close:.2f} < EMA50 {ema50:.2f} < EMA200 {ema200:.2f})"
+            return False, f"4H not bearish (Close={close:.2f}, EMA50={ema50:.2f}, EMA200={ema200:.2f})"
+    elif mode == "ema50":
+        if side == "LONG":
+            if close > ema50:
+                return True, f"4H Close {close:.2f} > EMA50 {ema50:.2f}"
+            return False, f"4H Close {close:.2f} <= EMA50 {ema50:.2f}"
+        else:
+            if close < ema50:
+                return True, f"4H Close {close:.2f} < EMA50 {ema50:.2f}"
+            return False, f"4H Close {close:.2f} >= EMA50 {ema50:.2f}"
+    return True, "Unknown mode, permitted"
+
+
+def is_signal_allowed_by_4h_confirmation(cfg: Config, sig: Signal, df_4h: pd.DataFrame | None, as_of_ts: int) -> tuple[bool, str]:
+    if not cfg.pullback_4h_confirm:
+        return True, "4H confirmation disabled"
+    return eval_4h_pullback_confirmation(
+        df_4h, sig.side, as_of_ts, mode=cfg.pullback_4h_mode, max_staleness_ms=TF_MS["4h"] * 2
+    )
+
+
+# --------------------------------------------------------------------------- #
 # Journal (SQLite)
 # --------------------------------------------------------------------------- #
 SCHEMA = """
@@ -350,7 +564,7 @@ CREATE TABLE IF NOT EXISTS trades (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     strategy TEXT NOT NULL, symbol TEXT NOT NULL, timeframe TEXT NOT NULL,
     signal_ts INTEGER NOT NULL, entry_ts INTEGER NOT NULL,
-    entry_price REAL NOT NULL, stop REAL NOT NULL, target REAL NOT NULL,
+    entry_price REAL NOT NULL, stop REAL NOT NULL, cur_stop REAL, target REAL NOT NULL,
     qty REAL NOT NULL, notional REAL NOT NULL, risk_amt REAL NOT NULL, entry_fee REAL NOT NULL,
     reason TEXT, side TEXT NOT NULL DEFAULT 'LONG',
     status TEXT NOT NULL DEFAULT 'OPEN',
@@ -382,8 +596,13 @@ def connect(path: str) -> sqlite3.Connection:
     con = sqlite3.connect(path)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
-    if "side" not in [r[1] for r in con.execute("PRAGMA table_info(trades)")]:
+    cols = [r[1] for r in con.execute("PRAGMA table_info(trades)")]
+    if "side" not in cols:
         con.execute("ALTER TABLE trades ADD COLUMN side TEXT NOT NULL DEFAULT 'LONG'")
+        con.commit()
+    if "cur_stop" not in cols:
+        con.execute("ALTER TABLE trades ADD COLUMN cur_stop REAL")
+        con.execute("UPDATE trades SET cur_stop = stop WHERE cur_stop IS NULL")
         con.commit()
     return con
 
@@ -461,10 +680,10 @@ def open_position(con, cfg: Config, sig: Signal, next_open: float) -> sqlite3.Ro
     entry_ts = sig.signal_ts + TF_MS[cfg.timeframe]
     cur = con.execute(
         """INSERT OR IGNORE INTO trades
-           (strategy,symbol,timeframe,signal_ts,entry_ts,entry_price,stop,target,qty,notional,
+           (strategy,symbol,timeframe,signal_ts,entry_ts,entry_price,stop,cur_stop,target,qty,notional,
             risk_amt,entry_fee,reason,side)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (sig.strategy, sig.symbol, cfg.timeframe, sig.signal_ts, entry_ts, fill, sig.stop,
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (sig.strategy, sig.symbol, cfg.timeframe, sig.signal_ts, entry_ts, fill, sig.stop, sig.stop,
          sig.target, qty, notional, risk_amt, notional * cfg.fee, sig.reason, sig.side),
     )
     if cur.rowcount == 0:
@@ -472,23 +691,28 @@ def open_position(con, cfg: Config, sig: Signal, next_open: float) -> sqlite3.Ro
     return con.execute("SELECT * FROM trades WHERE id=?", (cur.lastrowid,)).fetchone()
 
 
-def simulate_exit(side, entry_price, stop, target, qty, entry_fee, risk_amt, candles, cfg: Config, strategy: str = ""):
+def simulate_exit(side, entry_price, stop, target, qty, entry_fee, risk_amt, candles, cfg: Config, strategy: str = "",
+                  cur_stop: float | None = None, stop_state: dict | None = None):
     """Unified exit routine for live and backtest.
     - Pessimistic intrabar order: checks stop before target.
-    - Ratchets stop to breakeven + fees once unrealized profit reaches 1.2R.
+    - Ratchets stop to breakeven + fees once unrealized profit reaches exit_be_r (default 1.2R).
+    - Trails stop via ATR once profit reaches exit_trail_r (if enabled). Never loosens stop.
     - Trails stop at prior 20-bar low (ll20) for 'trend' strategy and doubles its max hold window."""
     long = side == "LONG"
-    cur_stop = float(stop)
-    init_risk = (entry_price - cur_stop) if long else (cur_stop - entry_price)
+    if cur_stop is not None:
+        active_stop = max(float(stop), float(cur_stop)) if long else min(float(stop), float(cur_stop))
+    else:
+        active_stop = float(stop)
+    init_risk = (entry_price - float(stop)) if long else (float(stop) - entry_price)
     fee_buffer = entry_price * (2 * cfg.fee + cfg.slippage)
     max_hold = cfg.max_bars * 2 if strategy == "trend" else cfg.max_bars
 
     for bars, row in enumerate(candles.itertuples(index=False), start=1):
         close_ts = int(row.ts) + TF_MS[cfg.timeframe]
-        if long and row.low <= cur_stop:
-            exit_px, reason = min(cur_stop, row.open) * (1 - cfg.slippage), "STOP"
-        elif not long and row.high >= cur_stop:
-            exit_px, reason = max(cur_stop, row.open) * (1 + cfg.slippage), "STOP"
+        if long and row.low <= active_stop:
+            exit_px, reason = min(active_stop, row.open) * (1 - cfg.slippage), "STOP"
+        elif not long and row.high >= active_stop:
+            exit_px, reason = max(active_stop, row.open) * (1 + cfg.slippage), "STOP"
         elif long and row.high >= target:
             exit_px, reason = max(target, row.open) * (1 - cfg.slippage), "TARGET"
         elif not long and row.low <= target:
@@ -496,59 +720,402 @@ def simulate_exit(side, entry_price, stop, target, qty, entry_fee, risk_amt, can
         elif bars >= max_hold:
             exit_px, reason = row.close * ((1 - cfg.slippage) if long else (1 + cfg.slippage)), "TIME"
         else:
-            if init_risk > 0:
-                if long and (row.high - entry_price) >= 1.2 * init_risk:
-                    cur_stop = max(cur_stop, entry_price + fee_buffer)
-                elif not long and (entry_price - row.low) >= 1.2 * init_risk:
-                    cur_stop = min(cur_stop, entry_price - fee_buffer)
+            # Stage 1: Breakeven ratchet (includes round-trip fees + slippage)
+            if init_risk > 0 and cfg.exit_be_r > 0:
+                if long and (row.high - entry_price) >= cfg.exit_be_r * init_risk:
+                    active_stop = max(active_stop, entry_price + fee_buffer)
+                elif not long and (entry_price - row.low) >= cfg.exit_be_r * init_risk:
+                    active_stop = min(active_stop, entry_price - fee_buffer)
+
+            # Stage 2: ATR Trailing (completed candles, never loosens stop)
+            if init_risk > 0 and cfg.exit_trail_r > 0:
+                atr_val = getattr(row, "atr", 0.0)
+                if not math.isnan(atr_val) and atr_val > 0:
+                    if long and (row.high - entry_price) >= cfg.exit_trail_r * init_risk:
+                        trail_px = float(row.close) - cfg.exit_trail_atr_mult * float(atr_val)
+                        active_stop = max(active_stop, trail_px)
+                    elif not long and (entry_price - row.low) >= cfg.exit_trail_r * init_risk:
+                        trail_px = float(row.close) + cfg.exit_trail_atr_mult * float(atr_val)
+                        active_stop = min(active_stop, trail_px)
+
+            # Stage 3: Strategy-specific rules (trend ll20 trailing)
             if strategy == "trend" and long and hasattr(row, "ll20") and not math.isnan(row.ll20):
-                cur_stop = max(cur_stop, float(row.ll20))
+                active_stop = max(active_stop, float(row.ll20))
+
+            if stop_state is not None:
+                stop_state["cur_stop"] = active_stop
             continue
+
+        if stop_state is not None:
+            stop_state["cur_stop"] = active_stop
 
         gross = (exit_px - entry_price) * qty if long else (entry_price - exit_px) * qty
         pnl = gross - entry_fee - exit_px * qty * cfg.fee
         return {"exit_ts": close_ts, "exit_price": float(exit_px), "exit_reason": reason, "pnl": float(pnl),
                 "r_multiple": float(pnl / risk_amt) if risk_amt > 0 else 0.0,
-                "outcome": "WIN" if pnl > 0 else "LOSS", "bars_held": bars}
+                "outcome": "WIN" if pnl > 0 else "LOSS", "bars_held": bars, "cur_stop": float(active_stop)}
+
+    if stop_state is not None:
+        stop_state["cur_stop"] = active_stop
     return None
 
 
-def find_exit(trade: sqlite3.Row, candles: pd.DataFrame, cfg: Config):
+def find_exit(trade: sqlite3.Row, candles: pd.DataFrame, cfg: Config, stop_state: dict | None = None):
     after = candles[candles["ts"] > trade["signal_ts"]]
-    return simulate_exit(trade["side"], trade["entry_price"], trade["stop"], trade["target"], trade["qty"],
-                         trade["entry_fee"], trade["risk_amt"], after, cfg, trade["strategy"])
+    init_stop = float(trade["stop"])
+    db_stop = float(trade["cur_stop"]) if "cur_stop" in trade.keys() and trade["cur_stop"] is not None else init_stop
+    cur_stop = max(init_stop, db_stop) if trade["side"] == "LONG" else min(init_stop, db_stop)
+    return simulate_exit(trade["side"], trade["entry_price"], init_stop, trade["target"], trade["qty"],
+                         trade["entry_fee"], trade["risk_amt"], after, cfg, trade["strategy"],
+                         cur_stop=cur_stop, stop_state=stop_state)
 
 
 def close_position(con, trade: sqlite3.Row, res: dict):
+    cur_stop_val = res.get("cur_stop", trade["stop"])
     con.execute(
-        """UPDATE trades SET status='CLOSED', exit_ts=?, exit_price=?, exit_reason=?, outcome=?,
+        """UPDATE trades SET status='CLOSED', cur_stop=?, exit_ts=?, exit_price=?, exit_reason=?, outcome=?,
            pnl=?, r_multiple=?, bars_held=? WHERE id=?""",
-        (res["exit_ts"], res["exit_price"], res["exit_reason"], res["outcome"], res["pnl"],
+        (cur_stop_val, res["exit_ts"], res["exit_price"], res["exit_reason"], res["outcome"], res["pnl"],
          res["r_multiple"], res["bars_held"], trade["id"]),
     )
     return res["outcome"], res["pnl"], res["r_multiple"]
 
 
 # --------------------------------------------------------------------------- #
-# Notifications (optional Telegram)
+# Event logging
 # --------------------------------------------------------------------------- #
-def notify(text: str) -> None:
-    token, chat = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
-    if not (token and chat):
-        return
+def log_event(con, kind: str, text: str) -> None:
+    con.execute("INSERT INTO events (ts, kind, text) VALUES (?,?,?)", (now_ms(), kind, text))
+    con.execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - 300")
+
+
+# --------------------------------------------------------------------------- #
+# Telegram Bot & Interactive Controls (Phase 2D)
+# --------------------------------------------------------------------------- #
+_PENDING_CONFIRMATIONS: dict[str, dict] = {}
+
+
+def send_telegram_message(token: str, chat_id: str | int, text: str) -> bool:
+    if not (token and chat_id):
+        return False
     try:
-        data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
-        urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=10).read()
+        data = urllib.parse.urlencode({"chat_id": str(chat_id), "text": text}).encode()
+        req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data)
+        urllib.request.urlopen(req, timeout=10).read()
+        return True
     except Exception as e:
-        log.warning("telegram failed: %s", e)
+        log.warning("telegram sendMessage failed: %s", e)
+        return False
+
+
+def notify(text: str) -> None:
+    token = os.getenv("TELEGRAM_TOKEN", "")
+    chat = os.getenv("TELEGRAM_CHAT_ID", "")
+    if token and chat:
+        send_telegram_message(token, chat, text)
+
+
+def get_telegram_updates(token: str, offset: int | None = None, timeout: int = 0) -> list[dict]:
+    if not token:
+        return []
+    try:
+        params: dict[str, str | int] = {"timeout": timeout}
+        if offset is not None:
+            params["offset"] = offset
+        qs = urllib.parse.urlencode(params)
+        url = f"https://api.telegram.org/bot{token}/getUpdates?{qs}"
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=timeout + 10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if data.get("ok"):
+                return data.get("result", [])
+    except Exception as e:
+        log.warning("telegram getUpdates failed: %s", e)
+    return []
+
+
+def is_telegram_authorized(chat_id: str | int, user_id: str | int | None, cfg: Config) -> bool:
+    """Verifies that the sender matches TELEGRAM_CHAT_ID or TELEGRAM_AUTHORIZED_USERS."""
+    raw_chats = cfg.telegram_chat_id or os.getenv("TELEGRAM_CHAT_ID", "")
+    raw_users = cfg.telegram_authorized_users or os.getenv("TELEGRAM_AUTHORIZED_USERS", "")
+    allowed_chats = {s.strip() for s in raw_chats.split(",") if s.strip()}
+    allowed_users = {s.strip() for s in raw_users.split(",") if s.strip()}
+
+    if not allowed_chats and not allowed_users:
+        return False
+
+    cid_str = str(chat_id).strip()
+    uid_str = str(user_id).strip() if user_id is not None else ""
+
+    if allowed_chats and cid_str in allowed_chats:
+        return True
+    if allowed_users and uid_str in allowed_users:
+        return True
+    return False
+
+
+def handle_status_command(cfg: Config, con: sqlite3.Connection) -> str:
+    active_strats = ", ".join(active_strategy_names(cfg))
+    open_trades = con.execute("SELECT * FROM trades WHERE status='OPEN' ORDER BY id ASC").fetchall()
+
+    last_event = con.execute("SELECT ts, text FROM events WHERE kind='scan' ORDER BY id DESC LIMIT 1").fetchone()
+    last_scan_str = fmt_ts(last_event[0]) if last_event else "None"
+
+    lines = [
+        "🤖 BOT STATUS: ACTIVE",
+        f"• Exchange: {cfg.exchange.upper()}",
+        f"• Timeframe: {cfg.timeframe}",
+        f"• Active Strategies ({len(active_strategy_names(cfg))}): {active_strats}",
+        f"• Open Positions: {len(open_trades)}",
+    ]
+    if cfg.btc_regime_filter:
+        lines.append(f"• BTC 4H Regime Filter: ENABLED (strategies: {cfg.btc_filter_strategies})")
+    if cfg.pullback_4h_confirm:
+        lines.append(f"• 4H Pullback Confirm: ENABLED (mode: {cfg.pullback_4h_mode})")
+
+    lines.append(f"• Last Cycle: {last_scan_str} UTC\n")
+
+    if not open_trades:
+        lines.append("Open Positions: None (0 active)")
+    else:
+        lines.append("Open Positions:")
+        for idx, tr in enumerate(open_trades, 1):
+            cur_stop = float(tr["cur_stop"]) if "cur_stop" in tr.keys() and tr["cur_stop"] is not None else float(tr["stop"])
+            lines.append(
+                f"{idx}. {tr['symbol']} {tr['side']} [{tr['strategy']}]\n"
+                f"   Entry: {float(tr['entry_price']):.6g} | Cur Stop: {cur_stop:.6g} | Target: {float(tr['target']):.6g} | Hold: {tr['bars_held']} bars"
+            )
+    return "\n".join(lines)
+
+
+def handle_pnl_command(con: sqlite3.Connection, cfg: Config) -> str:
+    closed = con.execute("SELECT * FROM trades WHERE status='CLOSED' ORDER BY exit_ts ASC").fetchall()
+    open_trades = con.execute("SELECT * FROM trades WHERE status='OPEN'").fetchall()
+
+    if not closed:
+        return f"📊 PnL Report: No closed trades recorded so far. (Open positions: {len(open_trades)})"
+
+    tot = len(closed)
+    wins = [t for t in closed if (t["pnl"] or 0) > 0]
+    losses = [t for t in closed if (t["pnl"] or 0) <= 0]
+    total_pnl = sum(t["pnl"] or 0.0 for t in closed)
+    gross_win = sum(t["pnl"] for t in wins) if wins else 0.0
+    gross_loss = abs(sum(t["pnl"] for t in losses)) if losses else 0.0
+    pf = (gross_win / gross_loss) if gross_loss > 0 else (float("inf") if gross_win > 0 else 0.0)
+    win_rate = (len(wins) / tot * 100) if tot else 0.0
+    avg_r = (sum(t["r_multiple"] or 0.0 for t in closed) / tot) if tot else 0.0
+
+    lines = [
+        "📊 PERFORMANCE & PnL REPORT",
+        f"• Total Closed Trades: {tot}",
+        f"• Win Rate: {win_rate:.1f}% ({len(wins)}W / {len(losses)}L)",
+        f"• Net Realized PnL: {total_pnl:+.2f} USDT",
+        f"• Profit Factor: {pf:.2f}",
+        f"• Expectancy (Avg R): {avg_r:+.2f}R",
+        f"• Currently Open Positions: {len(open_trades)}\n",
+        "Performance by Strategy:",
+    ]
+    by_strat: dict[str, list] = {}
+    for t in closed:
+        by_strat.setdefault(t["strategy"], []).append(t)
+
+    for sname in active_strategy_names(cfg):
+        strades = by_strat.get(sname, [])
+        stot = len(strades)
+        if stot == 0:
+            lines.append(f"• {sname:16s}: 0 trades")
+            continue
+        swins = sum(1 for t in strades if (t["pnl"] or 0) > 0)
+        spnl = sum(t["pnl"] or 0.0 for t in strades)
+        sgw = sum(t["pnl"] for t in strades if (t["pnl"] or 0) > 0)
+        sgl = abs(sum(t["pnl"] for t in strades if (t["pnl"] or 0) <= 0))
+        spf = (sgw / sgl) if sgl > 0 else (float("inf") if sgw > 0 else 0.0)
+        lines.append(
+            f"• {sname:16s}: {stot:2d} tr | WR {swins/stot*100:4.1f}% | PnL {spnl:+7.2f} USDT | PF {spf:4.2f}"
+        )
+    return "\n".join(lines)
+
+
+def handle_closeall_command(chat_id: str | int, subcmd: str, cfg: Config, con: sqlite3.Connection, ex=None) -> str:
+    cid_str = str(chat_id)
+    now_sec = time.time()
+    open_trades = con.execute("SELECT * FROM trades WHERE status='OPEN' ORDER BY id ASC").fetchall()
+
+    if subcmd == "cancel":
+        if cid_str in _PENDING_CONFIRMATIONS:
+            _PENDING_CONFIRMATIONS.pop(cid_str, None)
+            log_event(con, "telegram", f"Cancelled /closeall from chat_id={chat_id}")
+            con.commit()
+            return "❌ Emergency closeall cancelled. All positions remain open."
+        return "ℹ️ No pending closeall request to cancel."
+
+    if subcmd == "confirm":
+        pending = _PENDING_CONFIRMATIONS.get(cid_str)
+        if not pending or now_sec > pending.get("expires_at", 0):
+            _PENDING_CONFIRMATIONS.pop(cid_str, None)
+            return "❌ No active /closeall confirmation request (timed out or expired). Send /closeall to start again."
+
+        _PENDING_CONFIRMATIONS.pop(cid_str, None)
+        if not open_trades:
+            return "ℹ️ No open positions to close."
+
+        closed_summaries = []
+        total_pnl = 0.0
+        now_timestamp = now_ms()
+
+        for tr in open_trades:
+            sym = tr["symbol"]
+            long = tr["side"] == "LONG"
+            raw_px = None
+            if ex is not None:
+                try:
+                    ticker = ex.fetch_ticker(sym)
+                    if ticker and ticker.get("last"):
+                        raw_px = float(ticker["last"])
+                except Exception as e:
+                    log.warning("could not fetch live ticker for %s on closeall: %s", sym, e)
+            if raw_px is None:
+                scan_row = con.execute("SELECT price FROM scans WHERE symbol=? ORDER BY ts DESC LIMIT 1", (sym,)).fetchone()
+                raw_px = float(scan_row[0]) if scan_row else float(tr["entry_price"])
+
+            exit_px = raw_px * ((1 - cfg.slippage) if long else (1 + cfg.slippage))
+            qty = float(tr["qty"])
+            entry_px = float(tr["entry_price"])
+            entry_fee = float(tr["entry_fee"]) if "entry_fee" in tr.keys() and tr["entry_fee"] is not None else entry_px * qty * cfg.fee
+            risk_amt = float(tr["risk_amt"]) if "risk_amt" in tr.keys() and tr["risk_amt"] is not None else 0.0
+
+            gross = (exit_px - entry_px) * qty if long else (entry_px - exit_px) * qty
+            exit_fee = exit_px * qty * cfg.fee
+            pnl = gross - entry_fee - exit_fee
+            outcome = "WIN" if pnl > 0 else "LOSS"
+            r_multiple = (pnl / risk_amt) if risk_amt > 0 else 0.0
+            bars_held = tr["bars_held"] if "bars_held" in tr.keys() and tr["bars_held"] is not None else 0
+            cur_stop = tr["cur_stop"] if "cur_stop" in tr.keys() and tr["cur_stop"] is not None else tr["stop"]
+
+            con.execute(
+                """UPDATE trades SET status='CLOSED', cur_stop=?, exit_ts=?, exit_price=?, exit_reason='MANUAL_TELEGRAM',
+                   outcome=?, pnl=?, r_multiple=?, bars_held=? WHERE id=?""",
+                (cur_stop, now_timestamp, float(exit_px), outcome, float(pnl), float(r_multiple), bars_held, tr["id"]),
+            )
+            total_pnl += pnl
+            closed_summaries.append(f"• {sym} {tr['side']} [{tr['strategy']}]: {pnl:+.2f} USDT ({outcome} @ {exit_px:.6g})")
+
+        msg_log = f"Closed {len(open_trades)} position(s) via Telegram /closeall (Net PnL: {total_pnl:+.2f} USDT)"
+        log_event(con, "telegram_closeall", msg_log)
+        con.commit()
+
+        try:
+            write_report(cfg, con)
+        except Exception as e:
+            log.warning("could not write report after closeall: %s", e)
+
+        reply_lines = [
+            f"✅ Emergency close complete. Closed {len(open_trades)} position(s):",
+            *closed_summaries,
+            f"\nTotal Realized PnL: {total_pnl:+.2f} USDT.",
+            "Live journal updated.",
+        ]
+        return "\n".join(reply_lines)
+
+    # Initial /closeall request:
+    if not open_trades:
+        return "ℹ️ No open positions to close."
+
+    _PENDING_CONFIRMATIONS[cid_str] = {
+        "action": "closeall",
+        "expires_at": now_sec + 60.0,
+        "count": len(open_trades),
+    }
+    pos_lines = [
+        f"• {tr['symbol']} {tr['side']} [{tr['strategy']}] @ {float(tr['entry_price']):.6g}"
+        for tr in open_trades
+    ]
+    return (
+        f"⚠️ EMERGENCY CLOSEALL CONFIRMATION REQUESTED\n"
+        f"You have {len(open_trades)} open position(s):\n"
+        + "\n".join(pos_lines) +
+        f"\n\nAre you sure you want to close ALL positions at current market price?\n"
+        f"• Reply `/closeall confirm` within 60s to execute.\n"
+        f"• Reply `/closeall cancel` to abort."
+    )
+
+
+def handle_telegram_command(cmd_text: str, chat_id: str | int, user_id: str | int | None,
+                            cfg: Config, con: sqlite3.Connection, ex=None) -> str:
+    raw = cmd_text.strip()
+    if not is_telegram_authorized(chat_id, user_id, cfg):
+        log.warning("Unauthorized Telegram command '%s' from chat_id=%s, user_id=%s", raw, chat_id, user_id)
+        log_event(con, "telegram_unauthorized", f"Blocked command '{raw}' from chat_id={chat_id}, user_id={user_id}")
+        con.commit()
+        return "⛔ Unauthorized. Your ID is not permitted to control this bot."
+
+    log_event(con, "telegram_command", f"Received command '{raw}' from chat_id={chat_id}, user_id={user_id}")
+    con.commit()
+
+    parts = raw.split()
+    cmd = parts[0].lower().split("@")[0]  # strip bot username if present, e.g. /status@MyBot
+
+    if cmd == "/status":
+        return handle_status_command(cfg, con)
+    elif cmd == "/pnl":
+        return handle_pnl_command(con, cfg)
+    elif cmd == "/closeall":
+        subcmd = parts[1].lower() if len(parts) > 1 else ""
+        return handle_closeall_command(chat_id, subcmd, cfg, con, ex)
+    elif cmd in ("/help", "/start"):
+        return (
+            "🤖 Crypto Paper Trader Telegram Controls:\n\n"
+            "• /status - Bot health, active strategies, and open positions\n"
+            "• /pnl - Performance statistics and per-strategy PnL breakdown\n"
+            "• /closeall - Emergency market close of all open positions (two-step confirmation)\n"
+            "• /help - Display this command reference"
+        )
+    else:
+        return f"❓ Unknown command: {cmd}. Send /help for available commands."
+
+
+def process_telegram_updates(cfg: Config, con: sqlite3.Connection, ex=None,
+                             offset: int | None = None) -> int | None:
+    token = cfg.telegram_token or os.getenv("TELEGRAM_TOKEN", "")
+    if not token:
+        return offset
+
+    # If offset not explicitly passed, load last confirmed offset from meta table
+    if offset is None:
+        row = con.execute("SELECT v FROM meta WHERE k='tg_offset'").fetchone()
+        if row and row[0]:
+            try:
+                offset = int(row[0])
+            except (ValueError, TypeError):
+                offset = None
+
+    updates = get_telegram_updates(token, offset=offset, timeout=0)
+    latest_offset = offset
+    for up in updates:
+        up_id = up.get("update_id")
+        if up_id is not None:
+            latest_offset = up_id + 1
+        msg = up.get("message") or up.get("edited_message")
+        if not msg:
+            continue
+        chat_id = msg.get("chat", {}).get("id")
+        user_id = msg.get("from", {}).get("id")
+        text = msg.get("text", "").strip()
+        if text.startswith("/"):
+            reply = handle_telegram_command(text, chat_id, user_id, cfg, con, ex)
+            send_telegram_message(token, chat_id, reply)
+
+    # Persist updated offset so cycles and restarts never re-process old commands
+    if latest_offset is not None and latest_offset != offset:
+        con.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('tg_offset', ?)", (str(latest_offset),))
+        con.commit()
+
+    return latest_offset
 
 
 # --------------------------------------------------------------------------- #
 # One trading cycle
 # --------------------------------------------------------------------------- #
-def log_event(con, kind: str, text: str) -> None:
-    con.execute("INSERT INTO events (ts, kind, text) VALUES (?,?,?)", (now_ms(), kind, text))
-    con.execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - 300")
 
 
 def save_scan(con, name, symbol, scan: Scan, status, price, candle_ts) -> None:
@@ -605,9 +1172,10 @@ def run_once(cfg: Config, con: sqlite3.Connection, ex) -> dict:
         con.execute("INSERT OR IGNORE INTO meta VALUES (?,?)",
                     (f"bh:{symbol}", json.dumps({"ts": candle_ts, "price": price})))
 
-        # 1) manage open trades using enriched indicator dataframe (for ll20 trailing)
+        # 1) manage open trades using enriched indicator dataframe (for ll20 trailing and cur_stop persistence)
         for tr in con.execute("SELECT * FROM trades WHERE status='OPEN' AND symbol=?", (symbol,)).fetchall():
-            res = find_exit(tr, data, cfg)
+            stop_state = {}
+            res = find_exit(tr, data, cfg, stop_state=stop_state)
             if res:
                 outcome, pnl, r = close_position(con, tr, res)
                 summary["closed"] += 1
@@ -615,10 +1183,34 @@ def run_once(cfg: Config, con: sqlite3.Connection, ex) -> dict:
                 log.info(msg)
                 log_event(con, "close", msg)
                 notify(msg)
+            elif "cur_stop" in stop_state:
+                new_stop = float(stop_state["cur_stop"])
+                cur_in_db = float(tr["cur_stop"]) if "cur_stop" in tr.keys() and tr["cur_stop"] is not None else float(tr["stop"])
+                if abs(new_stop - cur_in_db) > 1e-6:
+                    con.execute("UPDATE trades SET cur_stop=? WHERE id=?", (new_stop, tr["id"]))
+                    log.info("[%s] %s stop adjusted: %.6g -> %.6g", tr["strategy"], symbol, cur_in_db, new_stop)
 
         ctx.append((symbol, raw, data, price, candle_ts))
 
+    # Evaluate BTC 4H regime once per scan cycle if filter is enabled
+    btc_regime_info = None
+    if cfg.btc_regime_filter:
+        btc_4h_raw = None
+        if cfg.timeframe == "4h":
+            for sym, raw_df, _, _, _ in ctx:
+                if sym == cfg.btc_regime_symbol:
+                    btc_4h_raw = raw_df
+                    break
+        if btc_4h_raw is None:
+            try:
+                btc_4h_raw = fetch_candles(ex, cfg.btc_regime_symbol, "4h", limit=max(cfg.candles, 260))
+            except Exception as e:
+                log.warning("Could not fetch BTC 4H data for regime filter: %s", e)
+                btc_4h_raw = None
+        btc_regime_info = eval_btc_regime(btc_4h_raw, as_of_ts=now_ms())
+
     # 2) scan every strategy AFTER all exits are booked
+    sym_4h_cache = {}
     for symbol, raw, data, price, candle_ts in ctx:
         last, prev, n = data.iloc[-1], data.iloc[-2], len(data)
         # Never approximate a next-candle entry with the signal candle's close.
@@ -638,19 +1230,56 @@ def run_once(cfg: Config, con: sqlite3.Connection, ex) -> dict:
             elif next_open is None:
                 status = "WAITING_NEXT_OPEN"
             else:
-                summary["signals"] += 1
-                tr = open_position(con, cfg, scan.signal, next_open)
-                if tr:
-                    status = "SIGNAL"
-                    summary["opened"] += 1
-                    msg = (f"[{name}] {symbol} {tr['side']} @ {tr['entry_price']:.6g} "
-                           f"stop {tr['stop']:.6g} target {tr['target']:.6g} ({scan.signal.reason})")
-                    log.info(msg)
-                    log_event(con, "open", msg)
-                    notify(msg)
+                apply_btc_filter = cfg.btc_regime_filter and (
+                    cfg.btc_filter_strategies == "all" or name in [s.strip() for s in cfg.btc_filter_strategies.split(",") if s.strip()]
+                )
+                if apply_btc_filter:
+                    allowed, block_reason = is_signal_allowed_by_btc_filter(cfg, scan.signal, btc_regime_info)
+                    filter_tag = "BTC 4H regime filter"
+                    filter_event_tag = "BTC 4H filter"
                 else:
+                    allowed, block_reason, filter_tag, filter_event_tag = True, "", "", ""
+
+                # Phase 2C: 4H Candle Confirmation for 1H Pullback entries
+                is_pullback_setup = (
+                    name in ("pullback", "short_pullback") or
+                    (name == "regime_switch" and scan.signal.side == "SHORT")
+                )
+                if allowed and cfg.pullback_4h_confirm and is_pullback_setup:
+                    if symbol not in sym_4h_cache:
+                        if cfg.timeframe == "4h":
+                            sym_4h_cache[symbol] = raw
+                        else:
+                            try:
+                                sym_4h_cache[symbol] = fetch_candles(ex, symbol, "4h", limit=max(cfg.candles, 260))
+                            except Exception as e:
+                                log.warning("Could not fetch 4H data for %s: %s", symbol, e)
+                                sym_4h_cache[symbol] = None
+                    allowed, block_reason = is_signal_allowed_by_4h_confirmation(
+                        cfg, scan.signal, sym_4h_cache.get(symbol), as_of_ts=now_ms()
+                    )
+                    filter_tag = "4H candle confirmation"
+                    filter_event_tag = "4H confirmation"
+
+                if not allowed:
                     status = "SKIPPED"
-                    log_event(con, "skip", f"[{name}] {symbol} signal skipped (max_same_side cap, gapped, or cap reached)")
+                    scan.checks.append((filter_tag, False, block_reason))
+                    log.info("[%s] %s %s blocked by %s: %s", name, symbol, scan.signal.side, filter_event_tag, block_reason)
+                    log_event(con, "skip", f"[{name}] {symbol} {scan.signal.side} blocked by {filter_event_tag}: {block_reason}")
+                else:
+                    summary["signals"] += 1
+                    tr = open_position(con, cfg, scan.signal, next_open)
+                    if tr:
+                        status = "SIGNAL"
+                        summary["opened"] += 1
+                        msg = (f"[{name}] {symbol} {tr['side']} @ {tr['entry_price']:.6g} "
+                               f"stop {tr['stop']:.6g} target {tr['target']:.6g} ({scan.signal.reason})")
+                        log.info(msg)
+                        log_event(con, "open", msg)
+                        notify(msg)
+                    else:
+                        status = "SKIPPED"
+                        log_event(con, "skip", f"[{name}] {symbol} signal skipped (max_same_side cap, gapped, or cap reached)")
             save_scan(con, name, symbol, scan, status, price, candle_ts)
 
     log_event(con, "scan", f"Scanned {len(cfg.symbols)} coins: {summary['signals']} signal(s), "
@@ -706,12 +1335,28 @@ def _step_open_trade(tr: dict, row, close_ts: int, cfg: Config) -> bool:
         exit_px, reason = row.close * ((1 - cfg.slippage) if long else (1 + cfg.slippage)), "TIME"
     else:
         init_risk = tr["init_risk"]
-        if init_risk > 0:
-            if long and (row.high - entry_price) >= 1.2 * init_risk:
-                tr["cur_stop"] = max(cur_stop, entry_price + tr["fee_buffer"])
-            elif not long and (entry_price - row.low) >= 1.2 * init_risk:
-                tr["cur_stop"] = min(cur_stop, entry_price - tr["fee_buffer"])
-        if tr["strategy"] == "trend" and long and not math.isnan(row.ll20):
+        fee_buffer = tr["fee_buffer"]
+
+        # Stage 1: Breakeven ratchet
+        if init_risk > 0 and cfg.exit_be_r > 0:
+            if long and (row.high - entry_price) >= cfg.exit_be_r * init_risk:
+                tr["cur_stop"] = max(tr["cur_stop"], entry_price + fee_buffer)
+            elif not long and (entry_price - row.low) >= cfg.exit_be_r * init_risk:
+                tr["cur_stop"] = min(tr["cur_stop"], entry_price - fee_buffer)
+
+        # Stage 2: ATR Trailing (completed candles, never loosens stop)
+        if init_risk > 0 and cfg.exit_trail_r > 0:
+            atr_val = getattr(row, "atr", 0.0)
+            if not math.isnan(atr_val) and atr_val > 0:
+                if long and (row.high - entry_price) >= cfg.exit_trail_r * init_risk:
+                    trail_px = float(row.close) - cfg.exit_trail_atr_mult * float(atr_val)
+                    tr["cur_stop"] = max(tr["cur_stop"], trail_px)
+                elif not long and (entry_price - row.low) >= cfg.exit_trail_r * init_risk:
+                    trail_px = float(row.close) + cfg.exit_trail_atr_mult * float(atr_val)
+                    tr["cur_stop"] = min(tr["cur_stop"], trail_px)
+
+        # Stage 3: Strategy-specific rules (trend ll20 trailing)
+        if tr["strategy"] == "trend" and long and hasattr(row, "ll20") and not math.isnan(row.ll20):
             tr["cur_stop"] = max(tr["cur_stop"], float(row.ll20))
         return False
 
@@ -746,7 +1391,8 @@ def _force_close_at_end(tr: dict, row, close_ts: int, cfg: Config) -> None:
         tr.pop(key, None)
 
 
-def portfolio_backtest(cfg: Config, frames: dict[str, pd.DataFrame]):
+def portfolio_backtest(cfg: Config, frames: dict[str, pd.DataFrame], btc_4h_frame: pd.DataFrame | None = None,
+                       frames_4h: dict[str, pd.DataFrame] | None = None):
     """Replays history candle-by-candle without look-ahead pre-computation."""
     tf = TF_MS[cfg.timeframe]
     data = {}
@@ -765,6 +1411,44 @@ def portfolio_backtest(cfg: Config, frames: dict[str, pd.DataFrame]):
     # temporarily erase an open position from the portfolio equity estimate.
     last_close_by_symbol = {}
     open_, done = [], []
+
+    # Prepare BTC 4H data for regime filter if enabled
+    btc_4h_data = None
+    blocked_by_regime = {"total": 0, "by_strategy": {}, "by_symbol": {}}
+    if cfg.btc_regime_filter:
+        btc_raw = btc_4h_frame if btc_4h_frame is not None else frames.get(cfg.btc_regime_symbol)
+        if btc_raw is not None and len(btc_raw) >= 210:
+            if cfg.timeframe == "4h" and btc_4h_frame is None:
+                btc_4h_df = btc_raw
+            elif btc_4h_frame is not None:
+                btc_4h_df = btc_4h_frame
+            else:
+                btc_4h_df = resample_to_4h(btc_raw)
+            if len(btc_4h_df) >= 210:
+                btc_d = btc_4h_df.copy()
+                if "ema50" not in btc_d.columns:
+                    btc_d["ema50"] = ema(btc_d["close"], 50)
+                if "ema200" not in btc_d.columns:
+                    btc_d["ema200"] = ema(btc_d["close"], 200)
+                btc_d["close_ts"] = btc_d["ts"] + TF_MS["4h"]
+                btc_4h_data = btc_d
+
+    # Prepare 4H data for pullback confirmation if enabled (Phase 2C)
+    data_4h = {}
+    blocked_by_4h_confirm = {"total": 0, "by_strategy": {}, "by_symbol": {}}
+    if cfg.pullback_4h_confirm:
+        for sym, df_1h in frames.items():
+            if frames_4h is not None and sym in frames_4h and len(frames_4h[sym]) >= 210:
+                d4 = frames_4h[sym].copy()
+            else:
+                d4 = resample_to_4h(df_1h)
+            if len(d4) >= 210:
+                if "ema50" not in d4.columns:
+                    d4["ema50"] = ema(d4["close"], 50)
+                if "ema200" not in d4.columns:
+                    d4["ema200"] = ema(d4["close"], 200)
+                d4["close_ts"] = d4["ts"] + TF_MS["4h"]
+                data_4h[sym] = d4
 
     for t in times:
         now_t = t + tf
@@ -786,6 +1470,22 @@ def portfolio_backtest(cfg: Config, frames: dict[str, pd.DataFrame]):
             if idx is not None:
                 last_close_by_symbol[sym] = float(recs[idx].close)
 
+        # Determine BTC 4H regime as of now_t (only completed 4H candles)
+        btc_regime_info = None
+        if cfg.btc_regime_filter:
+            if btc_4h_data is not None:
+                close_arr = btc_4h_data["close_ts"].to_numpy()
+                idx = int(np.searchsorted(close_arr, now_t, side="right")) - 1
+                if idx >= 209:
+                    sub = btc_4h_data.iloc[:idx + 1]
+                    btc_regime_info = eval_btc_regime(sub, as_of_ts=now_t)
+                else:
+                    btc_regime_info = BtcRegimeInfo("INSUFFICIENT", None, None, None, None,
+                                                    "Insufficient completed BTC 4H candles", False)
+            else:
+                btc_regime_info = BtcRegimeInfo("MISSING", None, None, None, None,
+                                                "No BTC data available", False)
+
         # 2) Scan for new entries filling at candle `t + tf` open (`recs[i + 1].open`)
         for sym, (d, recs, pos) in data.items():
             i = pos.get(t)
@@ -798,6 +1498,41 @@ def portfolio_backtest(cfg: Config, frames: dict[str, pd.DataFrame]):
                 sig = fn(sym, recs[i], recs[i - 1], i + 1).signal
                 if sig is None:
                     continue
+                apply_btc_filter = cfg.btc_regime_filter and (
+                    cfg.btc_filter_strategies == "all" or name in [s.strip() for s in cfg.btc_filter_strategies.split(",") if s.strip()]
+                )
+                if apply_btc_filter:
+                    allowed, _ = is_signal_allowed_by_btc_filter(cfg, sig, btc_regime_info)
+                    if not allowed:
+                        blocked_by_regime["total"] += 1
+                        blocked_by_regime["by_strategy"][name] = blocked_by_regime["by_strategy"].get(name, 0) + 1
+                        blocked_by_regime["by_symbol"][sym] = blocked_by_regime["by_symbol"].get(sym, 0) + 1
+                        continue
+
+                # Phase 2C: 4H Candle Confirmation for 1H Pullback entries
+                is_pullback_setup = (
+                    name in ("pullback", "short_pullback") or
+                    (name == "regime_switch" and sig.side == "SHORT")
+                )
+                if cfg.pullback_4h_confirm and is_pullback_setup:
+                    d4 = data_4h.get(sym)
+                    if d4 is not None:
+                        close_arr = d4["close_ts"].to_numpy()
+                        idx_4h = int(np.searchsorted(close_arr, now_t, side="right")) - 1
+                        if idx_4h >= 209:
+                            sub_4h = d4.iloc[:idx_4h + 1]
+                            ok, _ = eval_4h_pullback_confirmation(
+                                sub_4h, sig.side, as_of_ts=now_t, mode=cfg.pullback_4h_mode
+                            )
+                        else:
+                            ok = False
+                    else:
+                        ok = False
+                    if not ok:
+                        blocked_by_4h_confirm["total"] += 1
+                        blocked_by_4h_confirm["by_strategy"][name] = blocked_by_4h_confirm["by_strategy"].get(name, 0) + 1
+                        blocked_by_4h_confirm["by_symbol"][sym] = blocked_by_4h_confirm["by_symbol"].get(sym, 0) + 1
+                        continue
                 if sum(1 for o in open_ if o["strategy"] == name and o["side"] == sig.side) >= cfg.max_same_side:
                     continue
                 raw_entry = recs[i + 1].open
@@ -851,7 +1586,9 @@ def portfolio_backtest(cfg: Config, frames: dict[str, pd.DataFrame]):
     for name in STRATEGIES:
         equity_curves[name].append((end_ts, cfg.start_equity + realized[name]))
 
-    return done, {"data": data, "trade_from": trade_from, "end": end_ts, "equity_curves": equity_curves}
+    return done, {"data": data, "trade_from": trade_from, "end": end_ts, "equity_curves": equity_curves,
+                  "blocked_by_btc_regime": blocked_by_regime,
+                  "blocked_by_4h_confirm": blocked_by_4h_confirm}
 
 
 def _buy_hold(data: dict, t0: int, t1: int, cfg: Config) -> float:
@@ -1006,7 +1743,14 @@ def run_backtest(cfg: Config, ex) -> dict:
         except Exception as e:
             log.error("history failed for %s: %s", sym, e)
             coverage[sym] = {"candles": 0, "complete": 0, "from": "-", "to": "-", "error": str(e)[:120]}
-    trades, meta = portfolio_backtest(cfg, frames)
+    btc_4h_frame = None
+    if cfg.btc_regime_filter and cfg.timeframe != "4h":
+        try:
+            log.info("downloading 4H history for BTC regime filter ...")
+            btc_4h_frame = fetch_history(ex, cfg.btc_regime_symbol, "4h", cfg.backtest_days + 45, cfg.exchange)
+        except Exception as e:
+            log.warning("could not fetch 4H BTC history for filter: %s", e)
+    trades, meta = portfolio_backtest(cfg, frames, btc_4h_frame=btc_4h_frame)
     res = {"generated_at": now_ms(), "exchange": cfg.exchange, "timeframe": cfg.timeframe,
            "days": cfg.backtest_days, "fee": cfg.fee, "slippage": cfg.slippage,
            "start_equity": cfg.start_equity, "coverage": coverage, "strategies": {}, "benchmark": None,
@@ -1461,12 +2205,19 @@ def write_report(cfg: Config, con: sqlite3.Connection) -> None:
         short = r.side == "SHORT"
         chg = None if not now else ((r.entry_price - now) if short else (now - r.entry_price)) / r.entry_price
         pl = "-" if chg is None else f"<span class='{'up' if chg >= 0 else 'down'}'>{chg:+.2%}</span>"
+        cur_stop_val = getattr(r, "cur_stop", None)
+        cur_stop_val = float(cur_stop_val) if cur_stop_val is not None else float(r.stop)
+        init_stop_val = float(r.stop)
+        if abs(cur_stop_val - init_stop_val) < 1e-6:
+            stop_display = f"{cur_stop_val:.6g}"
+        else:
+            stop_display = f"<b>{cur_stop_val:.6g}</b> <small class='mut'>(orig {init_stop_val:.6g})</small>"
         orows.append(f"<tr><td>{_nice(r.strategy)}</td><td class='coin'>{esc(r.symbol)}</td>"
                      f"<td><span class='chip {'bad' if short else 'ok'}'>{r.side}</span></td><td>{_t(r.entry_ts)}</td>"
                      f"<td>{r.entry_price:.6g}</td><td>{f'{now:.6g}' if now else '-'}</td><td>{pl}</td>"
-                     f"<td class='down'>{r.stop:.6g}</td><td class='up'>{r.target:.6g}</td></tr>")
+                     f"<td class='down'>{stop_display}</td><td class='up'>{r.target:.6g}</td></tr>")
     open_tbl = ("<div class='wrap'><table><tr><th>Strategy</th><th>Coin</th><th>Side</th><th>Entered</th><th>Entry</th>"
-                "<th>Now</th><th>Open P/L</th><th>Stop</th><th>Target</th></tr>"
+                "<th>Now</th><th>Open P/L</th><th>Stop (active)</th><th>Target</th></tr>"
                 + ("".join(orows) or "<tr><td colspan='9' class='mut'>No open trades right now.</td></tr>") + "</table></div>")
 
     crows = []
@@ -1541,8 +2292,10 @@ will work with real money. Times are shown in your local time zone.</p>
 def cycle(cfg: Config, ex) -> None:
     con = connect(cfg.db_path)
     try:
+        process_telegram_updates(cfg, con, ex)
         s = run_once(cfg, con, ex)
         write_report(cfg, con)
+        process_telegram_updates(cfg, con, ex)
         log.info("cycle done: opened=%(opened)d closed=%(closed)d errors=%(errors)d", s)
     finally:
         con.close()
@@ -1550,7 +2303,7 @@ def cycle(cfg: Config, ex) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Crypto paper-trading forward tester")
-    ap.add_argument("command", choices=["run", "loop", "report", "backtest"])
+    ap.add_argument("command", choices=["run", "loop", "report", "backtest", "telegram"])
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = Config()
@@ -1562,6 +2315,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     ex = make_exchange(cfg)
+    if args.command == "telegram":
+        print("Starting Telegram command listener (Ctrl+C to stop)...")
+        while True:
+            con = connect(cfg.db_path)
+            try:
+                process_telegram_updates(cfg, con, ex)
+            except Exception as e:
+                log.warning("telegram poll error: %s", e)
+            finally:
+                con.close()
+            time.sleep(2.0)
+        return 0
     if args.command == "backtest":
         res = run_backtest(cfg, ex)
         con = connect(cfg.db_path)
@@ -1586,7 +2351,17 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             log.exception("cycle failed; will retry next candle")
         wake = (now_ms() // step + 1) * step + 15_000
-        time.sleep(max(1.0, (wake - now_ms()) / 1000))
+        while now_ms() < wake:
+            token = cfg.telegram_token or os.getenv("TELEGRAM_TOKEN", "")
+            if token:
+                con = connect(cfg.db_path)
+                try:
+                    process_telegram_updates(cfg, con, ex)
+                except Exception as e:
+                    log.warning("telegram poll error: %s", e)
+                finally:
+                    con.close()
+            time.sleep(min(3.0, max(0.5, (wake - now_ms()) / 1000)))
 
 
 if __name__ == "__main__":

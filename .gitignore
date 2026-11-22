@@ -11,3 +11,6 @@ outputs/
 backtest_*.json
 backtest_*.csv
 docs/index.html
+cloudflared.exe
+cache_data/
+dry_run_trades.db

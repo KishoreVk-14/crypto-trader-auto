@@ -22,8 +22,10 @@ class PaperTraderCoreTests(unittest.TestCase):
             min_notional=10.0,
         )
 
-    def test_strategy_allowlist_defaults_to_all_and_accepts_one_strategy(self):
-        self.assertEqual(set(pt.active_strategy_names(self.cfg)), set(pt.STRATEGIES))
+    def test_strategy_allowlist_defaults_to_pruned_and_accepts_all(self):
+        self.assertEqual(set(pt.active_strategy_names(self.cfg)), {"breakout", "trend", "regime_switch", "short_pullback"})
+        all_cfg = pt.replace(self.cfg, strategies_enabled="all")
+        self.assertEqual(set(pt.active_strategy_names(all_cfg)), set(pt.STRATEGIES))
         only_short_pullback = pt.replace(self.cfg, strategies_enabled="short_pullback")
         self.assertEqual(pt.active_strategy_names(only_short_pullback), ("short_pullback",))
 
@@ -63,7 +65,7 @@ class PaperTraderCoreTests(unittest.TestCase):
             with patch.object(pt, "fetch_candles", return_value=raw), \
                  patch.object(pt, "now_ms", return_value=ts[265] + 1), \
                  patch.dict(pt.STRATEGIES, {"pullback": one_signal}, clear=True):
-                summary = pt.run_once(pt.replace(self.cfg, symbols=("BTC/USDT",)), con, SimpleNamespace())
+                summary = pt.run_once(pt.replace(self.cfg, symbols=("BTC/USDT",), strategies_enabled="pullback"), con, SimpleNamespace())
 
             trade = con.execute("SELECT entry_price, entry_ts FROM trades").fetchone()
             self.assertEqual(summary["opened"], 1)
@@ -140,7 +142,7 @@ class PaperTraderCoreTests(unittest.TestCase):
             with patch.object(pt, "fetch_candles", return_value=raw), \
                  patch.object(pt, "now_ms", return_value=ts[264] + tf), \
                  patch.dict(pt.STRATEGIES, {"pullback": one_signal}, clear=True):
-                summary = pt.run_once(self.cfg, con, SimpleNamespace())
+                summary = pt.run_once(pt.replace(self.cfg, strategies_enabled="pullback"), con, SimpleNamespace())
 
             count = con.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
             status = con.execute("SELECT status FROM scans WHERE strategy='pullback'").fetchone()[0]
@@ -473,7 +475,7 @@ class PaperTraderCoreTests(unittest.TestCase):
             return SimpleNamespace(signal=signal)
 
         with patch.dict(pt.STRATEGIES, {"pullback": one_signal}, clear=True):
-            trades, meta = pt.portfolio_backtest(self.cfg, {"BTC/USDT": frame})
+            trades, meta = pt.portfolio_backtest(pt.replace(self.cfg, strategies_enabled="pullback"), {"BTC/USDT": frame})
 
         self.assertIsNotNone(meta)
         curve = meta["equity_curves"]["pullback"]

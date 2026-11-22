@@ -1,0 +1,22 @@
+[Unit]
+Description=Crypto Paper Trader Bot (Loop Service)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/crypto-trader-auto
+EnvironmentFile=/home/ubuntu/crypto-trader-auto/.env
+ExecStart=/usr/bin/python3 paper_trader.py loop
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=crypto-trader
+
+# Hardening
+ProtectSystem=full
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
