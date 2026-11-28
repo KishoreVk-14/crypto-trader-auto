@@ -95,6 +95,18 @@ class Config:
     telegram_token: str = os.getenv("TELEGRAM_TOKEN", "")
     telegram_chat_id: str = os.getenv("TELEGRAM_CHAT_ID", "")
     telegram_authorized_users: str = os.getenv("TELEGRAM_AUTHORIZED_USERS", "")
+    # Phase 4A: AI Trading Desk & Shadow War Room
+    ai_desk_enabled: bool = _env_bool("AI_DESK_ENABLED", False)
+    ai_desk_mode: str = os.getenv("AI_DESK_MODE", "shadow")
+    ai_fail_open: bool = _env_bool("AI_FAIL_OPEN", True)
+    gemini_api_key: str = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", "")
+    model_manfred: str = os.getenv("MODEL_MANFRED", "gemini-3.5-flash-lite")
+    model_kishore: str = os.getenv("MODEL_KISHORE", "gemini-3.5-flash-lite")
+    model_jino: str = os.getenv("MODEL_JINO", "gemini-4-hydrogen")
+    model_boss: str = os.getenv("MODEL_BOSS", "gemini-4-hydrogen")
+    boss_max_weekly_loss_pct: float = _env_float("BOSS_MAX_WEEKLY_LOSS_PCT", 0.05)
+    desk_feed_path: str = os.getenv("DESK_FEED_PATH", "docs/desk_feed.json")
+    desk_report_path: str = os.getenv("DESK_REPORT_PATH", "docs/desk.html")
 
 
 # --------------------------------------------------------------------------- #
@@ -604,6 +616,11 @@ def connect(path: str) -> sqlite3.Connection:
         con.execute("ALTER TABLE trades ADD COLUMN cur_stop REAL")
         con.execute("UPDATE trades SET cur_stop = stop WHERE cur_stop IS NULL")
         con.commit()
+    try:
+        from src.ai_desk.shadow import init_ai_desk_db
+        init_ai_desk_db(con)
+    except Exception as e:
+        log.debug("AI Desk DB init skipped: %s", e)
     return con
 
 
@@ -665,7 +682,7 @@ def size_position(cfg: Config, equity: float, open_notional_: float, fill: float
     return qty, notional, qty * estimated_loss_per_unit
 
 
-def open_position(con, cfg: Config, sig: Signal, next_open: float) -> sqlite3.Row | None:
+def open_position(con, cfg: Config, sig: Signal, next_open: float, sizing_multiplier: float = 1.0) -> sqlite3.Row | None:
     """Enter at the NEXT candle's open (plus adverse slippage). Enforces correlation cap."""
     if open_same_side_count(con, sig.strategy, sig.side) >= cfg.max_same_side:
         return None
@@ -677,6 +694,12 @@ def open_position(con, cfg: Config, sig: Signal, next_open: float) -> sqlite3.Ro
     if sz is None:
         return None
     qty, notional, risk_amt = sz
+    if sizing_multiplier != 1.0:
+        qty = qty * sizing_multiplier
+        notional = qty * fill
+        risk_amt = risk_amt * sizing_multiplier
+        if notional < cfg.min_notional:
+            return None
     entry_ts = sig.signal_ts + TF_MS[cfg.timeframe]
     cur = con.execute(
         """INSERT OR IGNORE INTO trades
@@ -1139,6 +1162,7 @@ def run_once(cfg: Config, con: sqlite3.Connection, ex) -> dict:
     tf = TF_MS[cfg.timeframe]
     summary = {"opened": 0, "closed": 0, "errors": 0, "signals": 0}
     ctx = []
+    market_frames: dict[str, pd.DataFrame] = {}
 
     for symbol in cfg.symbols:
         try:
@@ -1152,6 +1176,7 @@ def run_once(cfg: Config, con: sqlite3.Connection, ex) -> dict:
         closed = raw[raw["ts"] + tf <= now_ms()].reset_index(drop=True)
         if len(closed) < 2:
             continue
+        market_frames[symbol] = closed
         data = add_indicators(closed)
         # Persist a bounded OHLC/indicator window for the interactive decision chart.
         chart_rows = data.tail(120)
@@ -1268,19 +1293,88 @@ def run_once(cfg: Config, con: sqlite3.Connection, ex) -> dict:
                     log_event(con, "skip", f"[{name}] {symbol} {scan.signal.side} blocked by {filter_event_tag}: {block_reason}")
                 else:
                     summary["signals"] += 1
-                    tr = open_position(con, cfg, scan.signal, next_open)
-                    if tr:
-                        status = "SIGNAL"
-                        summary["opened"] += 1
-                        msg = (f"[{name}] {symbol} {tr['side']} @ {tr['entry_price']:.6g} "
-                               f"stop {tr['stop']:.6g} target {tr['target']:.6g} ({scan.signal.reason})")
-                        log.info(msg)
-                        log_event(con, "open", msg)
-                        notify(msg)
-                    else:
+                    desk_action = "EXECUTE"
+                    sizing_multiplier = 1.0
+                    if getattr(cfg, "ai_desk_enabled", False):
+                        try:
+                            from src.ai_desk.orchestrator import deliberate_candidate_signal
+                            from src.ai_desk.schemas import CandidateSignal, MarketContext, CandleSummary
+                            cand_sig = CandidateSignal(
+                                symbol=symbol,
+                                strategy=name,
+                                side=scan.signal.side,
+                                entry_price=float(next_open),
+                                stop=float(scan.signal.stop),
+                                target=float(scan.signal.target),
+                                risk_reward=float(getattr(scan.signal, "risk_reward", 2.0)),
+                                atr=float(last.atr),
+                                timeframe=cfg.timeframe,
+                                timestamp=int(last.ts),
+                            )
+                            c_summaries = [
+                                CandleSummary(ts=int(c.ts), open=float(c.open), high=float(c.high),
+                                              low=float(c.low), close=float(c.close), volume=float(c.volume))
+                                for c in data.tail(20).itertuples()
+                            ]
+                            open_pos_rows = con.execute("SELECT symbol, strategy, side, entry_price, qty FROM trades WHERE status='OPEN'").fetchall()
+                            open_positions = [{"symbol": r[0], "strategy": r[1], "side": r[2], "entry_price": r[3], "shares": r[4]} for r in open_pos_rows]
+                            mkt_ctx = MarketContext(
+                                btc_regime=btc_regime_info.regime if btc_regime_info else "NEUTRAL",
+                                btc_regime_reason=btc_regime_info.reason if btc_regime_info else "",
+                                last_20_candles=c_summaries,
+                                open_positions=open_positions,
+                                current_equity=float(strategy_equity(con, cfg, name)),
+                                available_cash=float(strategy_equity(con, cfg, name)),
+                                directional_exposure={
+                                    "LONG": sum(1 for o in open_positions if o["side"] == "LONG"),
+                                    "SHORT": sum(1 for o in open_positions if o["side"] == "SHORT"),
+                                },
+                            )
+                            fill_est = entry_fill(scan.signal.side, next_open, cfg)
+                            sz_est = size_position(cfg, strategy_equity(con, cfg, name), open_notional(con, name), fill_est, scan.signal.stop, scan.signal.side)
+                            hypo_qty = sz_est[0] if sz_est else 1.0
+
+                            desk_action, sizing_multiplier, sess_res = deliberate_candidate_signal(
+                                cfg=cfg,
+                                con=con,
+                                signal=cand_sig,
+                                context=mkt_ctx,
+                                indicators_summary={"rsi": float(last.rsi), "adx": float(last.adx), "atr": float(last.atr), "ema50": float(last.ema50), "ema200": float(last.ema200)},
+                                hypothetical_shares=hypo_qty,
+                            )
+                        except Exception as e:
+                            log.error("AI Desk deliberation failed: %s", e)
+                            if getattr(cfg, "ai_fail_open", True):
+                                desk_action = "FALLBACK_EXECUTE"
+                                sizing_multiplier = 1.0
+                            else:
+                                desk_action = "ERROR_BLOCKED"
+                                sizing_multiplier = 0.0
+
+                    if getattr(cfg, "ai_desk_mode", "shadow") == "live" and desk_action in ("VETO", "CIRCUIT_BREAKER", "ERROR_BLOCKED"):
                         status = "SKIPPED"
-                        log_event(con, "skip", f"[{name}] {symbol} signal skipped (max_same_side cap, gapped, or cap reached)")
+                        log.info("[%s] %s %s blocked by AI Desk verdict: %s", name, symbol, scan.signal.side, desk_action)
+                        log_event(con, "skip", f"[{name}] {symbol} {scan.signal.side} blocked by AI Desk ({desk_action})")
+                    else:
+                        tr = open_position(con, cfg, scan.signal, next_open, sizing_multiplier=sizing_multiplier)
+                        if tr:
+                            status = "SIGNAL"
+                            summary["opened"] += 1
+                            msg = (f"[{name}] {symbol} {tr['side']} @ {tr['entry_price']:.6g} "
+                                   f"stop {tr['stop']:.6g} target {tr['target']:.6g} ({scan.signal.reason})")
+                            log.info(msg)
+                            log_event(con, "open", msg)
+                            notify(msg)
+                        else:
+                            status = "SKIPPED"
+                            log_event(con, "skip", f"[{name}] {symbol} signal skipped (max_same_side cap, gapped, or cap reached)")
             save_scan(con, name, symbol, scan, status, price, candle_ts)
+
+    try:
+        from src.ai_desk.shadow import update_shadow_trades
+        update_shadow_trades(con, cfg, market_frames, simulate_exit_fn=simulate_exit)
+    except Exception as e:
+        log.debug("Shadow trades exit update skipped: %s", e)
 
     log_event(con, "scan", f"Scanned {len(cfg.symbols)} coins: {summary['signals']} signal(s), "
                            f"{summary['opened']} opened, {summary['closed']} closed")
@@ -2212,7 +2306,16 @@ def write_report(cfg: Config, con: sqlite3.Connection) -> None:
             stop_display = f"{cur_stop_val:.6g}"
         else:
             stop_display = f"<b>{cur_stop_val:.6g}</b> <small class='mut'>(orig {init_stop_val:.6g})</small>"
-        orows.append(f"<tr><td>{_nice(r.strategy)}</td><td class='coin'>{esc(r.symbol)}</td>"
+        desk_badge = ""
+        try:
+            dv = con.execute("SELECT final_action, sizing_multiplier FROM desk_sessions WHERE symbol=? ORDER BY timestamp DESC LIMIT 1", (r.symbol,)).fetchone()
+            if dv:
+                act, sz = dv[0], dv[1]
+                chip_cls = "ok" if act == "EXECUTE" else ("warn" if act == "REDUCE" else "bad")
+                desk_badge = f" <span class='chip {chip_cls}' style='font-size:10px;'>DESK: {act} ({sz:g}x)</span>"
+        except Exception:
+            pass
+        orows.append(f"<tr><td>{_nice(r.strategy)}{desk_badge}</td><td class='coin'>{esc(r.symbol)}</td>"
                      f"<td><span class='chip {'bad' if short else 'ok'}'>{r.side}</span></td><td>{_t(r.entry_ts)}</td>"
                      f"<td>{r.entry_price:.6g}</td><td>{f'{now:.6g}' if now else '-'}</td><td>{pl}</td>"
                      f"<td class='down'>{stop_display}</td><td class='up'>{r.target:.6g}</td></tr>")
@@ -2263,9 +2366,21 @@ def write_report(cfg: Config, con: sqlite3.Connection) -> None:
     nxt = (last_scan // tf + 1) * tf + 15_000 if last_scan else None
     pill = (f'<span class="pill" id="pill" data-last="{last_scan}" data-max="{int(tf * 2.5)}">Live &middot; last scan {_t(last_scan)}</span>'
             if last_scan else '<span class="pill warn">Waiting for first scan</span>')
+    top_nav = """<div class="top-nav" style="display:flex;justify-content:space-between;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 18px;margin-bottom:20px;">
+  <div style="font-weight:700;font-size:16px;display:flex;align-items:center;gap:10px;">
+    <span>🏛️ Crypto Trading Platform</span>
+    <span class="chip ok" style="font-size:11px;">Phase 3+4A Ready</span>
+  </div>
+  <div style="display:flex;gap:10px;">
+    <a href="index.html" style="padding:7px 16px;border-radius:8px;background:var(--info);color:#fff;font-weight:600;font-size:13px;text-decoration:none;">Trading Journal</a>
+    <a href="desk.html" style="padding:7px 16px;border-radius:8px;background:var(--soft);color:var(--mut);font-weight:600;font-size:13px;text-decoration:none;">🏛️ AI War Room</a>
+  </div>
+</div>"""
+
     page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="300">
 <title>Paper trading journal</title><style>{CSS}</style></head><body><main>
+{top_nav}
 <div class="top"><div><h1>Paper trading journal</h1>
 <p class="meta">Simulated money only &middot; {esc(cfg.exchange)} &middot; {esc(cfg.timeframe)} candles &middot;
 {esc(', '.join(cfg.symbols))}</p></div>{pill}</div>
@@ -2285,6 +2400,14 @@ will work with real money. Times are shown in your local time zone.</p>
     Path(cfg.report_path).parent.mkdir(parents=True, exist_ok=True)
     Path(cfg.report_path).write_text(page, encoding="utf-8")
 
+    try:
+        from src.dashboard.desk_view import write_desk_report
+        from src.ai_desk.orchestrator import flush_feed
+        write_desk_report(cfg, con)
+        flush_feed(con, cfg.desk_feed_path)
+    except Exception as e:
+        log.debug("AI Desk report sync skipped: %s", e)
+
 
 # --------------------------------------------------------------------------- #
 # CLI
@@ -2303,7 +2426,7 @@ def cycle(cfg: Config, ex) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Crypto paper-trading forward tester")
-    ap.add_argument("command", choices=["run", "loop", "report", "backtest", "telegram"])
+    ap.add_argument("command", choices=["run", "loop", "report", "backtest", "telegram", "boss_review"])
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = Config()
@@ -2313,6 +2436,36 @@ def main(argv: list[str] | None = None) -> int:
         write_report(cfg, con)
         con.close()
         return 0
+
+    if args.command == "boss_review":
+        con = connect(cfg.db_path)
+        try:
+            from src.ai_desk.client import GeminiDeskClient
+            from src.ai_desk.agents.boss import generate_boss_review, format_boss_telegram_message
+            from src.dashboard.desk_view import write_desk_report
+            from src.ai_desk.orchestrator import flush_feed
+
+            client = GeminiDeskClient(api_key=cfg.gemini_api_key)
+            review, t_in, t_out = generate_boss_review(
+                client=client,
+                con=con,
+                start_equity=cfg.start_equity,
+                max_loss_pct=cfg.boss_max_weekly_loss_pct,
+                model=cfg.model_boss,
+            )
+            msg = format_boss_telegram_message(review)
+            print("\n" + "=" * 80)
+            print(msg)
+            print("=" * 80 + "\n")
+            if cfg.telegram_token:
+                send_telegram_message(cfg, msg)
+                con.execute("UPDATE boss_reports SET telegram_sent=1 WHERE id=(SELECT MAX(id) FROM boss_reports)")
+                con.commit()
+            write_desk_report(cfg, con)
+            flush_feed(con, cfg.desk_feed_path)
+            return 0
+        finally:
+            con.close()
 
     ex = make_exchange(cfg)
     if args.command == "telegram":

@@ -11,6 +11,9 @@ outputs/
 backtest_*.json
 backtest_*.csv
 docs/index.html
+docs/desk.html
+docs/desk_feed.json
+live_dashboard.html
 cloudflared.exe
 cache_data/
-dry_run_trades.db
+dry_run_*.db
